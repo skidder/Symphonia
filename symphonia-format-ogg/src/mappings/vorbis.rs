@@ -717,15 +717,110 @@ pub fn ilog(x: u32) -> u32 {
     32 - x.leading_zeros()
 }
 
+/// Compute the number of values of a Vorbis lookup type 1 codebook: the largest
+/// integer `value` such that `value ^ dimensions <= entries` (Vorbis I
+/// specification, section 9.2.3). Both parameters come straight from the setup
+/// header, so they are untrusted. The root is computed with exact integer
+/// arithmetic and never panics.
 #[inline(always)]
 fn lookup1_values(entries: u32, dimensions: u16) -> u32 {
-    // (value ^ dimensions) <= entries
-    // [(value ^ dimensions) ^ (1 / dimensions)] = lower[entries ^ (1 / dimensions)]
-    // value = lower[entries ^ (1 / dimensions)]
-    let value = (entries as f32).powf(1.0f32 / f32::from(dimensions)).floor() as u32;
+    // A codebook without dimensions has no values to look up. The decoder crate
+    // has always returned 0 for this case.
+    if dimensions == 0 {
+        return 0;
+    }
 
-    assert!(value.pow(u32::from(dimensions)) <= entries);
-    assert!((value + 1).pow(u32::from(dimensions)) > entries);
+    let d = u32::from(dimensions);
+    let fits =
+        |value: u32| u64::from(value).checked_pow(d).is_some_and(|p| p <= u64::from(entries));
+
+    // Estimate the root in f64, then correct with exact integer arithmetic. The
+    // loops are reached at most a couple of iterations each: they exist to make
+    // the result exact by construction, whatever the estimate returned.
+    let mut value = (entries as f64).powf(1.0 / f64::from(d)).floor() as u32;
+
+    while value > 0 && !fits(value) {
+        value -= 1;
+    }
+    while value < u32::MAX && fits(value + 1) {
+        value += 1;
+    }
 
     value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lookup1_values;
+
+    fn naive_lookup1_values(entries: u32, dimensions: u16) -> u32 {
+        let mut x = 1u32;
+
+        // If dimensions is 0, then the only acceptable value for entries is 0 because 0 ^ 0 = 1.
+        if dimensions > 0 {
+            loop {
+                // Since entries is 24-bit, an overflow of u32 will by definition exceed the number
+                // of entries.
+                let Some(x_pow) = x.checked_pow(u32::from(dimensions))
+                else {
+                    break;
+                };
+
+                if x_pow > entries {
+                    break;
+                }
+                x += 1;
+            }
+        }
+
+        x - 1
+    }
+
+    #[test]
+    fn verify_lookup1_values() {
+        assert_eq!(lookup1_values(0, 0), naive_lookup1_values(0, 1));
+        assert_eq!(lookup1_values(1, 0), naive_lookup1_values(1, 0));
+        assert_eq!(lookup1_values(0, 1), naive_lookup1_values(0, 1));
+        assert_eq!(lookup1_values(1, 1), naive_lookup1_values(1, 1));
+        assert_eq!(lookup1_values(361, 2), naive_lookup1_values(361, 2));
+        assert_eq!(lookup1_values(560, 3), naive_lookup1_values(560, 3));
+        assert_eq!(lookup1_values(3, 950), naive_lookup1_values(3, 950));
+        assert_eq!(lookup1_values(0xffff, 0xff), naive_lookup1_values(0xffff, 0xff));
+        assert_eq!(lookup1_values(0, u16::MAX), naive_lookup1_values(0, u16::MAX));
+        assert_eq!(lookup1_values(1, u16::MAX), naive_lookup1_values(1, u16::MAX));
+        assert_eq!(lookup1_values(0xff_ffff, u16::MAX), naive_lookup1_values(0xff_ffff, u16::MAX));
+        // Pre-fix, the f32 root of the 24-bit entry maximum for 3 dimensions
+        // rounded up to 256, and 256^3 overflows the entry count, panicking on
+        // the first assert.
+        assert_eq!(lookup1_values(0xff_ffff, 3), naive_lookup1_values(0xff_ffff, 3));
+        // Pre-fix, a zero dimensions made the root infinite, and the second assert
+        // panicked for any non-zero entries.
+        assert_eq!(lookup1_values(1, 0), 0);
+        assert_eq!(lookup1_values(0xff_ffff, 0), 0);
+        // Pre-fix, (value + 1).pow(32) overflowed u32 for a root of 1.
+        assert_eq!(lookup1_values(1, 32), naive_lookup1_values(1, 32));
+        assert_eq!(lookup1_values(1, 64), naive_lookup1_values(1, 64));
+    }
+
+    #[test]
+    fn verify_lookup1_values_sweep() {
+        // Sweep every dimensions value up to 64 against the naive oracle, over an
+        // exhaustive small range and a logarithmic spread up to the 24-bit maximum
+        // that a setup header can encode, including the powers of two around it.
+        let mut entries_values: Vec<u32> = (0..=65).collect();
+        for shift in 6..24 {
+            entries_values.extend([(1u32 << shift) - 1, 1u32 << shift, (1u32 << shift) + 1]);
+        }
+        entries_values.push(0xff_ffff);
+
+        for dimensions in 0u16..=64 {
+            for &entries in &entries_values {
+                assert_eq!(
+                    lookup1_values(entries, dimensions),
+                    naive_lookup1_values(entries, dimensions),
+                    "entries={entries}, dimensions={dimensions}"
+                );
+            }
+        }
+    }
 }

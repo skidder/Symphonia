@@ -30,19 +30,30 @@ fn float32_unpack(x: u32) -> f32 {
 ///
 /// The return value for this function is defined to be ’the greatest integer value for which the
 /// return value to the power of `dimensions` is less than or equal to `entries`.
+/// Both parameters come straight from the setup header, so they are untrusted.
+/// The root is computed with exact integer arithmetic and never panics.
 #[inline(always)]
 fn lookup1_values(entries: u32, dimensions: u16) -> u32 {
-    // Prevent division by 0.
+    // A codebook without dimensions has no values to look up.
     if dimensions == 0 {
         return 0;
     }
 
-    // (value ^ dimensions) <= entries
-    // [(value ^ dimensions) ^ (1 / dimensions)] = lower[entries ^ (1 / dimensions)]
-    // value = lower[entries ^ (1 / dimensions)]
-    let value = (entries as f32).powf(1.0f32 / f32::from(dimensions)).floor() as u32;
+    let d = u32::from(dimensions);
+    let fits =
+        |value: u32| u64::from(value).checked_pow(d).is_some_and(|p| p <= u64::from(entries));
 
-    assert!(value.pow(u32::from(dimensions)) <= entries);
+    // Estimate the root in f64, then correct with exact integer arithmetic. The
+    // loops are reached at most a couple of iterations each: they exist to make
+    // the result exact by construction, whatever the estimate returned.
+    let mut value = (entries as f64).powf(1.0 / f64::from(d)).floor() as u32;
+
+    while value > 0 && !fits(value) {
+        value -= 1;
+    }
+    while value < u32::MAX && fits(value + 1) {
+        value += 1;
+    }
 
     value
 }
@@ -472,6 +483,35 @@ mod tests {
         assert_eq!(lookup1_values(0, u16::MAX), naive_lookup1_values(0, u16::MAX));
         assert_eq!(lookup1_values(1, u16::MAX), naive_lookup1_values(1, u16::MAX));
         assert_eq!(lookup1_values(0xff_ffff, u16::MAX), naive_lookup1_values(0xff_ffff, u16::MAX));
+        // Pre-fix, the f32 root of the 24-bit entry maximum for 3 dimensions
+        // rounded up to 256, and 256^3 overflows the entry count, panicking on
+        // the assert.
+        assert_eq!(lookup1_values(0xff_ffff, 3), naive_lookup1_values(0xff_ffff, 3));
+        // Pre-fix, (value + 1).pow(32) overflowed u32 for a root of 1.
+        assert_eq!(lookup1_values(1, 32), naive_lookup1_values(1, 32));
+        assert_eq!(lookup1_values(1, 64), naive_lookup1_values(1, 64));
+    }
+
+    #[test]
+    fn verify_lookup1_values_sweep() {
+        // Sweep every dimensions value up to 64 against the naive oracle, over an
+        // exhaustive small range and a logarithmic spread up to the 24-bit maximum
+        // that a setup header can encode, including the powers of two around it.
+        let mut entries_values: Vec<u32> = (0..=65).collect();
+        for shift in 6..24 {
+            entries_values.extend([(1u32 << shift) - 1, 1u32 << shift, (1u32 << shift) + 1]);
+        }
+        entries_values.push(0xff_ffff);
+
+        for dimensions in 0u16..=64 {
+            for &entries in &entries_values {
+                assert_eq!(
+                    lookup1_values(entries, dimensions),
+                    naive_lookup1_values(entries, dimensions),
+                    "entries={entries}, dimensions={dimensions}"
+                );
+            }
+        }
     }
 
     #[test]
